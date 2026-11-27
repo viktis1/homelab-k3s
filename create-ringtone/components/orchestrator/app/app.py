@@ -169,6 +169,13 @@ def generate(
         raise HTTPException(status_code=404, detail="Voice clip not found")
     voice_clip_path = recording["file_path"]
     language_code = recording["language"] if request.language == "auto" else request.language
+
+    if language_code is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Waiting for language identification",
+        )
+    
     language = langcodes.Language.get(language_code).display_name("en")
 
     # 3. Create a job in Postgres. Will return False if the job ID already exists.
