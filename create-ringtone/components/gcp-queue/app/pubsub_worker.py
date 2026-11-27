@@ -26,7 +26,20 @@ def callback(message):
             },
             timeout=30,
         )
+        # Reject requests that cannot be processed.
+        if response.status_code in (400, 404, 422):
+            print(
+                f"Ringtone submission rejected: "
+                f"job_id={payload.get('job_id')} "
+                f"clip_id={payload.get('clip_id')} "
+                f"status={response.status_code} "
+                f"detail={response.text}"
+            )
+            message.ack()
+            return
+        
         response.raise_for_status()
+
         job_id = response.json()["job_id"]
         print(f"Submitted ringtone job: {job_id}")
 
