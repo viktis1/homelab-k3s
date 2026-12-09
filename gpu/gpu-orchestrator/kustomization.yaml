@@ -16,4 +16,4 @@ resources:
 images:
   - name: gpu-orchestrator-image
     newName: ghcr.io/viktis1/gpu-orchestrator
-    newTag: "69d566d97b01cd8f0ffed89c36a947f7fe43550f"
+    newTag: "54322bb00323332a2df8e8d894c443e63873cc3d"
