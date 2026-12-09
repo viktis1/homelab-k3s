@@ -1,9 +1,11 @@
+import logging
 import os
 import uuid
 from pathlib import PurePosixPath
 
 import boto3
 from botocore.config import Config
+from google.api_core.exceptions import NotFound
 from google.cloud import pubsub_v1, storage
 
 import time
@@ -14,6 +16,7 @@ from database import init_db, register_voice, update_voice_language
 PROJECT = os.environ["GOOGLE_CLOUD_PROJECT"]
 SUBSCRIPTION = os.environ["PUBSUB_SUBSCRIPTION"]
 RUSTFS_BUCKET = os.environ["RUSTFS_BUCKET"]
+logger = logging.getLogger(__name__)
 
 
 GPU_ORCHESTRATOR_URL = "http://gpu-orchestrator.gpu-orchestrator.svc.viktor.cluster:8000" # is this correct? 
@@ -48,9 +51,8 @@ def classify_language(object_key: str) -> str:
     audio_url = signed_s3.generate_presigned_url(
         "get_object",
         Params={"Bucket": RUSTFS_BUCKET, "Key": object_key},
-        ExpiresIn=1800,
+        ExpiresIn=7200,
     )
-    print(f"Generated signed URL for LID: {audio_url}")
 
     # Submit GPU job
     response = requests.post(
@@ -62,7 +64,7 @@ def classify_language(object_key: str) -> str:
     job_name = response.json()["job"]
 
     # Wait for classification
-    deadline = time.monotonic() + 300 # 5 minutes
+    deadline = time.monotonic() + 3600
 
     while time.monotonic() < deadline:
         response = requests.get(
@@ -92,7 +94,10 @@ def copy_object(bucket, name, generation):
         name,
         generation=int(generation),
     )
-    blob.reload()  # Metadata is not available until the blob is reloaded
+    try:
+        blob.reload()
+    except NotFound as exc:
+        raise InvalidUploadError("Source object generation is no longer available") from exc
 
     gcs_path = PurePosixPath(name)
     if name.startswith("famous_people/"):
@@ -105,48 +110,52 @@ def copy_object(bucket, name, generation):
     else:
         # Personal recordings: UUID supplied by Android client
         parts = name.split("/")
-        if len(parts) != 3 or parts[0] != "users":
-            raise InvalidUploadError(f"Invalid upload path: {name}")
+        if len(parts) not in (3, 4) or parts[0] != "users" or not parts[1]:
+            raise InvalidUploadError("Invalid upload path")
         user_id = parts[1]
         voice_name = gcs_path.stem
         try:
             voice_uuid = str(uuid.UUID(blob.metadata["uuid"]))
         except (KeyError, ValueError, TypeError):
-            raise InvalidUploadError(
-                f"Missing or invalid UUID metadata: gs://{bucket}/{name}"
-            )
+            raise InvalidUploadError("Missing or invalid recording UUID") from None
+        if len(parts) == 4 and parts[2] != voice_uuid:
+            raise InvalidUploadError("Recording UUID does not match the object path")
         rustfs_path = f"users/{user_id}/{voice_uuid}{gcs_path.suffix}"
         public = False
 
     # Copy recording from GCS to RustFS
-    data = blob.download_as_bytes()
+    try:
+        data = blob.download_as_bytes()
+    except NotFound as exc:
+        raise InvalidUploadError("Source object generation disappeared during download") from exc
     s3.put_object(
         Bucket=RUSTFS_BUCKET,
         Key=rustfs_path,
         Body=data,
     )
-    print(f"Copied gs://{bucket}/{name} -> {RUSTFS_BUCKET}/{name}")
 
     # Register recording
-    register_voice(
+    registered = register_voice(
         voice_uuid=voice_uuid,
         user_id=user_id,
         contact=voice_name,
         file_path=rustfs_path,
         public=public,
     )
-    print(f"Registered voice-upload {voice_uuid}({voice_name}, user={user_id})")
 
     # Classify language
     language = classify_language(rustfs_path)
 
-    update_voice_language(voice_uuid, language)# Register recording
-    print("language was detected and updated in the database: \n", language)
+    update_voice_language(voice_uuid, language)
 
 
 def callback(message):
     try:
         attrs = message.attributes
+        if (attrs.get("eventType") != "OBJECT_FINALIZE" or
+                attrs.get("bucketId") != f"voice-upload-{PROJECT}" or
+                not attrs.get("objectId") or not attrs.get("objectGeneration", "").isdigit()):
+            raise InvalidUploadError("Invalid storage event")
         copy_object(
             attrs["bucketId"], #The bucket ID comes in the message
             attrs["objectId"], # The object ID comes in the message
@@ -154,19 +163,30 @@ def callback(message):
         )
         message.ack()
     except InvalidUploadError as e:
-        print(f"Rejected upload: {e}")
+        logger.warning("Discarded voice upload (message %s): %s", message.message_id, e)
         message.ack()
     except Exception as e:
-        print(f"Transfer failed: {e}")
+        logger.warning("Voice upload will retry after %s (message %s)", type(e).__name__, message.message_id)
         message.nack()
 
 
 if __name__ == "__main__":
-    init_db()
-    ensure_bucket()
+    logging.basicConfig(level=logging.INFO)
+    while True:
+        try:
+            init_db()
+            ensure_bucket()
+            break
+        except Exception as exc:
+            logger.warning("Ingest startup will retry after %s", type(exc).__name__)
+            time.sleep(5)
     with pubsub_v1.SubscriberClient() as subscriber:
         subscription = subscriber.subscription_path(PROJECT, SUBSCRIPTION)
-        future = subscriber.subscribe(subscription, callback=callback) # This will extend the acknowledge deadline during callback (up to 1 hour): https://docs.cloud.google.com/pubsub/docs/lease-management
+        future = subscriber.subscribe(
+            subscription,
+            callback=callback,
+            flow_control=pubsub_v1.types.FlowControl(max_messages=1, max_lease_duration=3900),
+        )
         print(f"Listening on {subscription}")
         try:
             future.result()

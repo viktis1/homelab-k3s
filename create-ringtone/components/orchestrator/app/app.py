@@ -1,7 +1,8 @@
 import os
 import uuid
+from threading import Event, Thread
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, APIRouter, Depends, Request
+from fastapi import FastAPI, HTTPException, APIRouter, Depends, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, UUID4
 from typing import Literal
@@ -16,21 +17,26 @@ import secrets
 import langcodes
 
 
-from database import init_db, create_job, set_job, get_job, return_voice, list_user_voices
+from database import init_db, create_job, get_job, return_voice, list_user_voices
 from main import (
-    create_ringtone,
+    run_queue,
     get_object_bytes,
     get_reference_audio_stream,
-    PUBLIC_VOICE_PREFIX
 )
 
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db() # Before the app starts
-    yield # This is where the app runs
-    # Nothing happens on app shutdown, since I am not using a database connection pool.
+    init_db()
+    stop = Event()
+    worker = Thread(target=run_queue, args=(stop,), daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join(timeout=5)
 
 app = FastAPI(
     lifespan=lifespan,
@@ -157,56 +163,52 @@ def get_generation_uid(
 )
 def generate(
     request: CreateRingtoneRequest, 
-    background_tasks: BackgroundTasks,
     uid: str = Depends(get_generation_uid),
     ):
     # 1. Generate a job ID (or use the provided one)
     job_id = request.job_id.hex if request.job_id else uuid.uuid4().hex
 
-    # 2. Look up the recording in Postgres.
-    recording = return_voice(request.clip_id, uid)
-    if recording is None:
-        raise HTTPException(status_code=404, detail="Voice clip not found")
-    voice_clip_path = recording["file_path"]
-    language_code = recording["language"] if request.language == "auto" else request.language
+    existing = get_job(job_id, uid)
+    if existing is None:
+        recording = require_voice(request.clip_id, uid)
+        language_code = recording["language"] if request.language == "auto" else request.language
+        if language_code is None:
+            raise HTTPException(status_code=503, detail="Waiting for language identification")
+        try:
+            language = langcodes.Language.get(language_code).display_name("en")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid language code") from None
 
-    if language_code is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Waiting for language identification",
-        )
-    
-    language = langcodes.Language.get(language_code).display_name("en")
-
-    # 3. Create a job in Postgres. Will return False if the job ID already exists.
-    created = create_job(
-        job_id, 
-        uid,
-        {
+        if create_job(job_id, uid, {
             "status": "queued",
             "receiver": request.receiver,
             "caller": request.caller,
-            "voice_clip_path": voice_clip_path,
-        },
-    )
-
-    # 4. If the job was created, start the background task to generate the ringtone.
-    if created:
-        background_tasks.add_task(
-            create_ringtone,
-            job_id,
-            request.receiver,
-            request.caller,
-            voice_clip_path,
-            language = language
-        )
+            "voice_clip_path": recording["file_path"],
+            "language": language,
+        }):
+            existing = {"status": "queued"}
+        else:
+            existing = get_job(job_id, uid)
+            if existing is None:
+                raise HTTPException(status_code=409, detail="Job ID unavailable")
 
     return {
         "job_id": job_id,
-        "status": "queued" if created else get_job(job_id, uid)["status"],
+        "status": existing["status"],
         "status_url": f"/status/{job_id}",
         "download_url": f"/download/{job_id}",
     }
+
+
+def require_voice(clip_id: str, uid: str) -> dict:
+    try:
+        recording = return_voice(clip_id, uid)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid clip ID") from None
+    if recording is None:
+        raise HTTPException(status_code=404, detail="Voice clip not found")
+    return recording
+
 
 @router.get(
     "/status/{job_id}",
@@ -288,12 +290,12 @@ def voice_preview(
     clip_id: str,
     uid: str = Depends(get_current_user),
     ):
-    voice = return_voice(clip_id, uid)
+    voice = require_voice(clip_id, uid)
     voice_clip_path = voice["file_path"]
 
     audio = get_reference_audio_stream(voice_clip_path)
 
-    if clip_id.lower().endswith(".mp3"):
+    if voice_clip_path.lower().endswith(".mp3"):
         media_type = "audio/mpeg"
     else:
         media_type = "audio/wav"

@@ -71,6 +71,11 @@ resource "google_pubsub_subscription" "voice_upload_ingest" {
   project                    = var.project_id
   topic                      = google_pubsub_topic.voice_upload.id
   message_retention_duration = "1209600s" # 14 days
+
+  retry_policy {
+    minimum_backoff = "10s"
+    maximum_backoff = "600s"
+  }
 }
 
 resource "google_service_account" "voice_upload_ingest" {

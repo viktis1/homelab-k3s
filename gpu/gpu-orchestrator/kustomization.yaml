@@ -8,6 +8,7 @@ resources:
   - resources/gpu-orchestrator.serviceaccount.yaml
   - resources/gpu-orchestrator.clusterrole.yaml
   - resources/gpu-orchestrator.deployment.yaml
+  - resources/gpu-orchestrator-results.pvc.yaml
   - resources/gpu-orchestrator.cloud-tls.certificate.cert-manager.yaml
   - resources/gpu-orchestrator.ingressroute.traefik.yaml
   - resources/gpu-orchestrator.service.yaml

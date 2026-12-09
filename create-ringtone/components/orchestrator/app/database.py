@@ -79,26 +79,42 @@ def set_job(job_id: str, value: dict):
     with connect() as conn:
         conn.execute(
             """
-            INSERT INTO ringtone_jobs (
-                job_id,
-                status,
-                details
-            )
-            VALUES (%s, %s, %s)
-
-            ON CONFLICT (job_id)
-            DO UPDATE SET
-                status = EXCLUDED.status,
-                details = ringtone_jobs.details
-                          || EXCLUDED.details,
+            UPDATE ringtone_jobs
+            SET status = %s,
+                details = details || %s,
                 updated_at = NOW()
+            WHERE job_id = %s AND status IN ('queued', 'running')
             """,
-            (
-                job_id,
-                value["status"],
-                Jsonb(value),
-            ),
+            (value["status"], Jsonb(value), job_id),
         )
+
+
+def close_legacy_jobs(conn):
+    """Terminalize pre-queue rows whose language and checkpoints were never persisted."""
+    return conn.execute(
+        """
+        UPDATE ringtone_jobs
+        SET status = 'failed',
+            details = details || %s,
+            updated_at = NOW()
+        WHERE status IN ('queued', 'running') AND NOT (details ? 'language')
+        """,
+        (Jsonb({
+            "status": "failed",
+            "error": "Generation was interrupted before resumable processing was available. Generate again.",
+        }),),
+    ).rowcount
+
+
+def next_job(conn):
+    return conn.execute(
+        """
+        SELECT job_id, details FROM ringtone_jobs
+        WHERE status IN ('queued', 'running') AND details ? 'language'
+        ORDER BY (status = 'running') DESC, created_at, job_id
+        LIMIT 1
+        """
+    ).fetchone()
 
 
 def get_job(job_id: str, user_id: str) -> dict | None:
@@ -109,7 +125,7 @@ def get_job(job_id: str, user_id: str) -> dict | None:
     with connect() as conn:
         row = conn.execute(
             """
-            SELECT status, details, created_at
+            SELECT status, details - 'translated_prompt', created_at
             FROM ringtone_jobs
             WHERE job_id = %s
                 and user_id = %s

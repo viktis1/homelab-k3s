@@ -43,14 +43,17 @@ def register_voice(
     public: bool,
     file_path: str,
 ) -> bool:
-    """Register a voice recording without its language."""
+    """Register the recording or confirm an existing registration matches."""
     with connect() as conn:
         row = conn.execute(
             """
             INSERT INTO voice_uploads
                 (uuid, user_id, contact, file_path, public)
             VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (uuid) DO NOTHING
+            ON CONFLICT (uuid) DO UPDATE SET uuid = EXCLUDED.uuid
+            WHERE voice_uploads.user_id IS NOT DISTINCT FROM EXCLUDED.user_id
+              AND voice_uploads.file_path = EXCLUDED.file_path
+              AND voice_uploads.public = EXCLUDED.public
             RETURNING uuid
             """,
             (uuid.UUID(voice_uuid), user_id, contact, file_path, public),

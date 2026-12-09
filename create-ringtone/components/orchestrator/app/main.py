@@ -1,16 +1,28 @@
+import logging
 import os
 import time
 import uuid
-from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import PurePosixPath
 
 import boto3
+import psycopg
 import requests
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
-from database import set_job, return_voice
+from database import close_legacy_jobs, connect, next_job, set_job
+
+logger = logging.getLogger(__name__)
+QUEUE_LOCK_ID = 726466840
+POLL_INTERVAL = 5
+
+
+class GenerationFailed(Exception):
+    pass
+
+
+class WorkerStopping(Exception):
+    pass
 
 
 # RustFS is the local object storage. Voice-upload is the bucket for uploaded reference audio.
@@ -85,14 +97,9 @@ def create_read_signed_url(
     )
 
 
-def save_ringtone(wav_bytes: bytes, caller: str, output_prefix="tester") -> str:
-    """Store the finished ringtone in RustFS and return its object key."""
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")[:-3]
-    safe_caller = caller.strip().replace("/", "_") or "unknown"
-    output_key = (
-        f"{output_prefix}/{safe_caller}/"
-        f"ringtone_{timestamp}_{uuid.uuid4().hex[:10]}.wav" # When using 10 hexadecimal characters, there is a 0.005% chance of a collision if you generate 10 000 ringtones at the same time. That is probably ok.
-    )
+def save_ringtone(wav_bytes: bytes, job_id: str) -> str:
+    """Use a stable key so recovery can repeat the final write."""
+    output_key = f"jobs/{job_id}.wav"
     s3.put_object(
         Bucket=RUSTFS_BUCKET_OUT,
         Key=output_key,
@@ -100,6 +107,7 @@ def save_ringtone(wav_bytes: bytes, caller: str, output_prefix="tester") -> str:
         ContentType="audio/wav",
     )
     return output_key
+
 
 def get_object_bytes(object_key: str) -> bytes:
     """
@@ -112,77 +120,55 @@ def get_object_bytes(object_key: str) -> bytes:
 # ---------------------------------------------------------------------------
 # GPU orchestrator helpers
 # ---------------------------------------------------------------------------
-def submit_job(job_type: str, prompt: str, reference_audio_url: str | None = None) -> str:
-    """
-    Submit one TTS Job:
-    POST /jobs/tts     {"prompt": "...",  "reference_audio_url": "http://{signed-url}"}
-    """
-    if job_type == "tts":
-        json = {"prompt": prompt, "reference_audio_url": reference_audio_url}
-    elif job_type == "llama":
-        json = {"prompt": prompt}
-    else:
-        raise ValueError(f"Unknown job_type: {job_type}")
-    response = requests.post(f"{GPU_ORCHESTRATOR_URL}/jobs/{job_type}", json=json, timeout=(10, 120))
+def run_stage(job_id, details, stage, job_type, payload, stop):
+    """Resume a Kubernetes Job using its stable per-stage identity."""
+    stage_id = uuid.uuid5(uuid.NAMESPACE_URL, f"ringtone:{job_id}:{stage}").hex
+    job_name = f"{job_type}-{stage_id}"
+    url = f"{GPU_ORCHESTRATOR_URL}/jobs/{job_type}"
+    if stop.is_set():
+        raise WorkerStopping
+    response = requests.post(url, params={"request_id": stage_id}, json=payload, timeout=15)
+    if response.status_code in (400, 404, 422):
+        raise GenerationFailed(f"{stage} submission was rejected (HTTP {response.status_code})")
     response.raise_for_status()
-    payload = response.json()
-    job_name = payload.get("job")
-    return job_name
+    set_job(job_id, {"status": "running", f"{stage}_job_id": job_name})
 
-
-
-def wait_for_result(job_id: str, job_type: str, job_name: str, status_name: str, timeout_seconds: int = 1200):
-    """
-    Poll gpu-orchestrator until the TTS/LLM Job finishes.
-    Store GPU Job status changes in PostgreSQL.
-
-    Current gpu-orchestrator behavior:
-    - 202 -> pending/running JSON
-    - 200 -> completed WAV bytes
-    - 500 -> failed JSON
-    """
-    result_url = f"{GPU_ORCHESTRATOR_URL}/jobs/{job_type}/{job_name}"
-    start_time = time.monotonic()
-    deadline = start_time + timeout_seconds
-    
-    previous_status = None
-
-    while time.monotonic() < deadline:
-        response = requests.get(result_url, timeout=(10, 120))
-
-        # Determine GPU Job status
-        if response.status_code == 202:
-            status = response.json()["status"]
-        elif response.status_code == 200:
-            status = "completed"
-        else:
-            status = "failed" if response.status_code == 500 else "unknown"
-
-        # Store status changes and duration on completion
-        if status != previous_status:
+    previous_status = details.get(f"{stage}_status")
+    started_polling = time.monotonic()
+    while not stop.is_set():
+        response = requests.get(f"{url}/{job_name}", timeout=15)
+        if response.status_code == 200:
             set_job(job_id, {
                 "status": "running",
-                f"{status_name}_status": status,
-                **(
-                    {f"{status_name}_duration_seconds": round(time.monotonic() - start_time, 2)}
-                    if status == "completed" else {}
-                ),
+                f"{stage}_status": "completed",
+                f"{stage}_duration_seconds": round(time.monotonic() - started_polling, 2),
             })
+            result = response.content if job_type == "tts" else response.text.strip()
+            if not result:
+                raise GenerationFailed(f"{stage} returned an empty result")
+            return result
+        if response.status_code == 500 and response.headers.get("content-type", "").startswith("application/json"):
+            result = response.json()
+            if result.get("status") == "failed":
+                set_job(job_id, {"status": "running", f"{stage}_status": "failed"})
+                raise GenerationFailed(f"{stage} failed: {result.get('reason') or 'GPU job failed'}")
+        if response.status_code == 410:
+            raise GenerationFailed(f"{stage} result is no longer available")
+        response.raise_for_status()
+        result = response.json()
+        status = result["status"]
+        if status != previous_status:
+            set_job(job_id, {"status": "running", f"{stage}_status": status})
             previous_status = status
-
-        # Handle result
-        if response.status_code == 200:
-            return response.content if job_type == "tts" else response.text
-        elif response.status_code != 202:
-            raise RuntimeError(
-                f"{job_type} job failed with HTTP {response.status_code}: {response.text}"
-            )
-        time.sleep(1)
-
-    set_job(job_id, {"status": "running", f"{status_name}_status": "timeout"})
-    raise TimeoutError(
-        f"{job_type} Job {job_name} did not finish within {timeout_seconds} seconds."
-    )
+        timestamp = result.get("running_since") if status == "running" else result.get("submitted_at")
+        if timestamp:
+            elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(timestamp)).total_seconds()
+            limit = 1200 if status == "running" else 3600
+            if elapsed >= limit:
+                set_job(job_id, {"status": "running", f"{stage}_status": "timeout"})
+                raise GenerationFailed(f"{stage} exceeded its {status} deadline ({limit // 60} minutes)")
+        stop.wait(POLL_INTERVAL)
+    raise WorkerStopping
 
 
 def get_reference_audio_stream(object_key: str):
@@ -199,26 +185,8 @@ def get_reference_audio_stream(object_key: str):
 # ---------------------------------------------------------------------------
 # Full creation pipeline
 # ---------------------------------------------------------------------------
-def wait_for_language(clip_id: str, uid: str, timeout_seconds: int = 1200) -> str:
-    """Wait until language detection has updated PostgreSQL."""
-    deadline = time.monotonic() + timeout_seconds
-
-    while time.monotonic() < deadline:
-        recording = return_voice(clip_id, uid)
-
-        if recording and recording["language"]:
-            return recording["language"]
-
-        time.sleep(10)
-
-    raise TimeoutError(f"Language detection timed out for {clip_id}")
-
-def generate_script(receiver: str, caller: str, job_id: str, language: str)-> str:
-    """
-    Translate the english prompt to the target language.
-    Afterwards, generate a short ringtone script.
-    """
-    translate_prompt = (
+def translation_prompt(receiver: str, caller: str, language: str) -> str:
+    return (
             f"Please translate the following prompt to {language}:\n"
             "Preserve all personal names exactly as written.\n \n"
 
@@ -237,60 +205,55 @@ def generate_script(receiver: str, caller: str, job_id: str, language: str)-> st
             f"The script is narrated by {caller} (the caller) in 1st person.\n"
             f"{caller} describes their situation calling {receiver}."
         )
-    # Translate
-    translate_job_name = submit_job("llama", translate_prompt)
-    set_job(job_id, {
-        "status": "running",
-        "llm_translate_job_id": translate_job_name,
-        "llm_translate_status": "submitted",
-    })
-    prompt = wait_for_result(job_id, "llama", translate_job_name, "llm_translate")
 
-    # Generate script
-    script_generation_name = submit_job("llama", prompt)
-    set_job(job_id, {
-        "status": "running",
-        "script_generation_job_id": script_generation_name,
-        "script_generation_status": "submitted",
-    })
-    script = wait_for_result(job_id, "llama", script_generation_name, "script_generation")
-    return script
 
-def create_ringtone(job_id: str, receiver: str, caller: str, voice_clip_path: str, language: str ):
+def create_ringtone(job_id, details, stop):
     set_job(job_id, {"status": "running"})
-    try:
-        # 0. wait for language detection to finish (if not already done)
-        if language is None:
-            language = wait_for_language(clip_id=voice_clip_path, uid=job_id)
-            set_job(job_id, {"status": "waiting", "language": language})
+    script = details.get("script")
+    if not script:
+        prompt = details.get("translated_prompt")
+        if not prompt:
+            prompt = run_stage(job_id, details, "llm_translate", "llama", {
+                "prompt": translation_prompt(details["receiver"], details["caller"], details["language"]),
+            }, stop)
+            set_job(job_id, {"status": "running", "translated_prompt": prompt})
+        script = run_stage(job_id, details, "script_generation", "llama", {"prompt": prompt}, stop)
+        set_job(job_id, {"status": "running", "script": script})
 
-        # 1. Generate script in the target language using LLMs
-        script = generate_script(receiver=receiver, caller=caller, job_id=job_id, language=language)
-
-        # 2. Generate signed URL for reference audio
-        reference_audio_url = create_read_signed_url(voice_clip_path)
-
-        # 3. Submit TTS Job
-        tts_job = submit_job(job_type="tts", prompt=script, reference_audio_url=reference_audio_url)
-        set_job(job_id, {
-            "status": "running",
-            "tts_job_id": tts_job,
-            "tts_status": "submitted",
-        })
-        wav_bytes = wait_for_result(job_id, "tts", tts_job, "tts")
-
-        # 4. Store the ringtone
-        output_key = save_ringtone(wav_bytes=wav_bytes, caller=caller)
-        set_job(job_id, {
-            "status": "done",
-            "output_key": output_key,
-            "script": script,
-        })
-
-    except Exception as exc:
-        set_job(job_id, {
-            "status": "failed",
-            "error": str(exc),
-        })
+    wav_bytes = run_stage(job_id, details, "tts", "tts", {
+        "prompt": script,
+        "reference_audio_url": create_read_signed_url(details["voice_clip_path"], expires_in=7200),
+    }, stop)
+    output_key = save_ringtone(wav_bytes, job_id)
+    set_job(job_id, {"status": "done", "output_key": output_key, "translated_prompt": None})
 
 
+def run_queue(stop):
+    """Drain the PostgreSQL queue one ringtone at a time for the shared GPU."""
+    while not stop.is_set():
+        try:
+            with connect() as conn:
+                conn.autocommit = True
+                locked = conn.execute("SELECT pg_try_advisory_lock(%s)", (QUEUE_LOCK_ID,)).fetchone()[0]
+                if locked:
+                    closed = close_legacy_jobs(conn)
+                    if closed:
+                        logger.info("Closed %s interrupted legacy jobs", closed)
+                    while not stop.is_set():
+                        job = next_job(conn)
+                        if job is None:
+                            stop.wait(2)
+                            continue
+                        job_id, details = job
+                        try:
+                            create_ringtone(job_id, details, stop)
+                        except (GenerationFailed, FileNotFoundError) as exc:
+                            error = str(exc) if isinstance(exc, GenerationFailed) else "Reference audio is missing."
+                            set_job(job_id, {"status": "failed", "error": error, "translated_prompt": None})
+        except WorkerStopping:
+            return
+        except (psycopg.Error, requests.RequestException, BotoCoreError, ClientError) as exc:
+            logger.warning("Generation queue will retry after %s", type(exc).__name__)
+        except Exception:
+            logger.exception("Unexpected generation queue error")
+        stop.wait(POLL_INTERVAL)

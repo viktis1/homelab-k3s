@@ -4,6 +4,8 @@ metadata:
   name: gpu-orchestrator
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: gpu-orchestrator
@@ -17,6 +19,9 @@ spec:
         - name: gpu-orchestrator-image
           image: gpu-orchestrator-image
           imagePullPolicy: Always
+          volumeMounts:
+            - name: results
+              mountPath: /results
           resources:
             requests:
               cpu: "50m"
@@ -24,3 +29,7 @@ spec:
             limits:
               cpu: "1000m"
               memory: "256Mi"
+      volumes:
+        - name: results
+          persistentVolumeClaim:
+            claimName: gpu-orchestrator-results

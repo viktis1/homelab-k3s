@@ -9,6 +9,11 @@ resource "google_pubsub_subscription" "ringtone_generate_worker" {
   topic = google_pubsub_topic.ringtone_generate.id
   # Keep jobs while the homelab is offline.
   message_retention_duration = "2678400s" # 31 days
+
+  retry_policy {
+    minimum_backoff = "10s"
+    maximum_backoff = "600s"
+  }
   # Don't expire the subscription if the homelab doesn't pull from it for long time.
   expiration_policy {
     ttl = ""

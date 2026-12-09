@@ -123,6 +123,15 @@ resource "google_firebaserules_ruleset" "voice_upload" {
               allow read: if request.auth != null
                           && request.auth.uid == userId;
             }
+            match /users/{userId}/{recordingId}/{fileName} {
+              allow create, update: if request.auth != null
+                            && request.auth.uid == userId
+                            && recordingId.matches('^[0-9a-f-]{36}$')
+                            && request.resource.contentType.matches('audio/.*')
+                            && request.resource.metadata.uuid == recordingId;
+              allow get: if request.auth != null
+                         && request.auth.uid == userId;
+            }
           }
         }
       EOT

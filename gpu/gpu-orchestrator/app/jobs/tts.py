@@ -1,9 +1,9 @@
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request as FastAPIRequest
 from fastapi.responses import FileResponse
-from kubernetes import client
 from pydantic import BaseModel
 
 
@@ -68,13 +68,10 @@ def build_job(
     return job
 
 
-def read_result(
-    core_api: client.CoreV1Api,
-    pod: client.V1Pod,
-    job_name: str,
-):
+def read_result(job_name: str):
     result_path = RESULT_DIR / f"{job_name}.wav"
-
+    if not result_path.is_file():
+        raise HTTPException(status_code=410, detail="The GPU result is unavailable")
     return FileResponse(
         path=result_path,
         media_type="audio/wav",
@@ -101,7 +98,14 @@ async def receive_result(
 
     RESULT_DIR.mkdir(parents=True, exist_ok=True)
     result_path = RESULT_DIR / f"{job_name}.wav"
-    result_path.write_bytes(wav_bytes)
+    with NamedTemporaryFile(dir=RESULT_DIR, delete=False) as pending:
+        temporary_path = Path(pending.name)
+        try:
+            pending.write(wav_bytes)
+            pending.close()
+            temporary_path.replace(result_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
     return {
         "job": job_name,
