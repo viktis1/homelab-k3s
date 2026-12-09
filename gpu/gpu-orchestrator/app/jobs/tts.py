@@ -4,6 +4,7 @@ from tempfile import NamedTemporaryFile
 import yaml
 from fastapi import APIRouter, HTTPException, Request as FastAPIRequest
 from fastapi.responses import FileResponse
+from kubernetes import client
 from pydantic import BaseModel
 
 
