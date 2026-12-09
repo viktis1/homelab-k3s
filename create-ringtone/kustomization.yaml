@@ -29,7 +29,7 @@ images:
 
 - name: create-ringtone-orchestrator-image
   newName: ghcr.io/viktis1/create-ringtone-orchestrator
-  newTag: "a11cb47bd265eff1876a77a37d59e4074936639a"
+  newTag: "69d566d97b01cd8f0ffed89c36a947f7fe43550f"
 
 - name: create-ringtone-pubsub-watcher-image
   newName: ghcr.io/viktis1/create-ringtone-pubsub-watcher
