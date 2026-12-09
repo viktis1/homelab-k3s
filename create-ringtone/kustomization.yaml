@@ -33,4 +33,4 @@ images:
 
 - name: create-ringtone-pubsub-watcher-image
   newName: ghcr.io/viktis1/create-ringtone-pubsub-watcher
-  newTag: "a2add87ef8765a61e4d70224a58bb03acade0df2"
+  newTag: "69d566d97b01cd8f0ffed89c36a947f7fe43550f"
