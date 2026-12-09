@@ -4,8 +4,6 @@ metadata:
   name: gpu-orchestrator
 spec:
   replicas: 1
-  strategy:
-    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: gpu-orchestrator
@@ -19,6 +17,11 @@ spec:
         - name: gpu-orchestrator-image
           image: gpu-orchestrator-image
           imagePullPolicy: Always
+          readinessProbe:
+            httpGet:
+              path: /job-types
+              port: 8000
+            periodSeconds: 2
           volumeMounts:
             - name: results
               mountPath: /results

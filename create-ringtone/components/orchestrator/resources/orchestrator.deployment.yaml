@@ -16,6 +16,11 @@ spec:
         - name: create-ringtone-orchestrator-image
           image: create-ringtone-orchestrator-image
           imagePullPolicy: Always
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 2
           env:
             # RustFS connection
             - name: RUSTFS_ACCESS_KEY
