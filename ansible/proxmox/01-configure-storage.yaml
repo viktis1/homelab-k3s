@@ -4,22 +4,49 @@
   become: true
   gather_facts: false
 
+  vars:
+    storage_pool: vmdata
+    storage_dataset: vmdata/storage
+    storage_mountpoint: /mnt/storage
+
   tasks:
    
     # --------------------------------------------------
     # 6. configure the storage as backup
     # --------------------------------------------------
+    - name: Require the existing VM data pool
+      ansible.builtin.command:
+        argv: [zpool, list, "{{ storage_pool }}"]
+      changed_when: false
+
     - name: Get existing ZFS datasets
       ansible.builtin.command:
-        argv: [zfs, list, -H, -o, name, -r, storage]
+        argv: [zfs, list, -H, -o, name, -r, "{{ storage_pool }}"]
       register: existing_datasets
       changed_when: false
 
+    - name: Create the backup parent dataset without repartitioning
+      ansible.builtin.command:
+        argv: [zfs, create, -o, "mountpoint={{ storage_mountpoint }}", "{{ storage_dataset }}"]
+      when: storage_dataset not in existing_datasets.stdout_lines
+
+    - name: Read the backup dataset mountpoint
+      ansible.builtin.command:
+        argv: [zfs, get, -H, -o, value, mountpoint, "{{ storage_dataset }}"]
+      register: dataset_mountpoint
+      changed_when: false
+
+    - name: Require the existing backup path
+      ansible.builtin.assert:
+        that:
+          - dataset_mountpoint.stdout == storage_mountpoint
+        fail_msg: "The backup dataset must be mounted at {{ storage_mountpoint }}."
+
     - name: Create ZFS datasets
       ansible.builtin.command:
-        argv: [zfs, create, "storage/{{ item }}"]
+        argv: [zfs, create, "{{ storage_dataset }}/{{ item }}"]
       loop: [backups, isos]
-      when: "'storage/' + item not in existing_datasets.stdout_lines"
+      when: "storage_dataset + '/' + item not in existing_datasets.stdout_lines"
 
     - name: Get existing Proxmox storage definitions
       ansible.builtin.command:
@@ -35,7 +62,7 @@
           - dir
           - pve-backups
           - --path
-          - /mnt/storage/backups
+          - "{{ storage_mountpoint }}/backups"
           - --content
           - backup
           - --prune-backups
@@ -48,7 +75,7 @@
 
     - name: Register Proxmox ISO storage
       ansible.builtin.command:
-        argv: [pvesm, add, dir, isos, --path, /mnt/storage/isos, --content, "iso,vztmpl,snippets", --is_mountpoint, "yes", --create-base-path, "0"]
+        argv: [pvesm, add, dir, isos, --path, "{{ storage_mountpoint }}/isos", --content, "iso,vztmpl,snippets", --is_mountpoint, "yes", --create-base-path, "0"]
       when: "'isos' not in (existing_storages.stdout | from_json | map(attribute='storage') | list)"
 
 
@@ -59,5 +86,10 @@
       loop:
         - zfs.target
         - zfs-import.target
-        - zfs-import@storage.service
+        - "zfs-import@{{ storage_pool }}.service"
         - zfs-mount.service
+
+    - name: Disable import of the retired backup pool
+      ansible.builtin.systemd_service:
+        name: zfs-import@storage.service
+        enabled: false

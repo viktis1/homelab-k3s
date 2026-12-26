@@ -11,6 +11,13 @@
 
   tasks:
 
+    - name: Block obsolete provisioning of the Windows disk
+      ansible.builtin.fail:
+        msg: >-
+          This historical playbook is disabled after the 2026-12-26 migration.
+          The Kingston disk is now reserved for Windows. Backup datasets live
+          under vmdata/storage; use 01-configure-storage.yaml instead.
+
     # ------------------------------------------------------------------------------------------------
     # 1. Inspect existing storage layout and warn the user about destruction.  
     #    Very hardcoded to my setup
